@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -53,6 +54,9 @@ def run_rlm(
         raise NotADirectoryError(f"Target repository not found: {repo_path}")
 
     logger = AuditLogger(log_dir=log_dir, run_id=run_id)
+    budget_state_file = logger.log_dir / f"{logger.run_id}_budget.json"
+    budget_state_file.write_text(json.dumps({"sub_call_count": 0, "total_tokens": 0}), encoding="utf-8")
+
     last_model_served = root_model or "default"
     last_model_requested = root_model or "default"
 
@@ -92,6 +96,8 @@ def run_rlm(
             messages.append({"role": "assistant", "content": model_response})
             code = extract_python_code(model_response)
 
+            current_call_id = f"call_{logger.run_id}_{iteration}"
+
             if not code:
                 # Model did not supply a python code block
                 msg = (
@@ -120,12 +126,17 @@ def run_rlm(
                 )
                 continue
 
-            # Execute extracted Python code in sandbox
+            # Execute extracted Python code in sandbox with sub_query context
             result = run_code(
                 code=code,
                 repo_path=repo,
                 timeout=timeout,
                 max_output_chars=max_output_chars,
+                parent_call_id=current_call_id,
+                run_id=logger.run_id,
+                iteration=iteration,
+                log_path=logger.log_path,
+                budget_state_file=budget_state_file,
             )
 
             logger.log_step(
@@ -178,11 +189,18 @@ def run_rlm(
         return []
 
     except Exception as exc:
+        final_status = "budget_exceeded" if "Budget exceeded" in str(exc) else "crashed"
         logger.log_summary(
-            final_status="crashed",
+            final_status=final_status,
             findings_count=0,
             total_iterations=iteration if "iteration" in locals() else 0,
             model_served=last_model_served,
             model_requested=last_model_requested,
         )
         raise exc
+    finally:
+        if budget_state_file.exists():
+            try:
+                budget_state_file.unlink()
+            except OSError:
+                pass

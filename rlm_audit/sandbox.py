@@ -49,6 +49,11 @@ def run_code(
     repo_path: str | Path,
     timeout: float = 30.0,
     max_output_chars: int = 4000,
+    parent_call_id: str | None = None,
+    run_id: str | None = None,
+    iteration: int = 1,
+    log_path: Path | None = None,
+    budget_state_file: Path | None = None,
 ) -> SandboxResult:
     """Execute model Python code in a sandboxed subprocess.
 
@@ -57,6 +62,11 @@ def run_code(
         repo_path: Absolute or relative path to the repository being audited.
         timeout: Maximum execution time in seconds.
         max_output_chars: Maximum character limit for returned output.
+        parent_call_id: Optional ID of the root LLM call that produced this code.
+        run_id: Optional audit run ID.
+        iteration: Current iteration number.
+        log_path: Path to the JSONL log file for logging sub-calls.
+        budget_state_file: Path to shared budget state tracking file.
 
     Returns:
         SandboxResult with output, exit status, and final findings if submitted.
@@ -85,6 +95,7 @@ def run_code(
             "builtins.list_files = rlm_env.list_files\n"
             "builtins.read_file = rlm_env.read_file\n"
             "builtins.grep = rlm_env.grep\n"
+            "builtins.sub_query = rlm_env.sub_query\n"
             "builtins.final = rlm_env.final\n\n"
             "with open(sys.argv[1], 'r', encoding='utf-8') as f:\n"
             "    user_src = f.read()\n\n"
@@ -97,6 +108,15 @@ def run_code(
         env["RLM_REPO_ROOT"] = str(resolved_repo)
         env["RLM_FINAL_OUTPUT_FILE"] = str(final_json_file)
         env["PYTHONUNBUFFERED"] = "1"
+        if parent_call_id:
+            env["RLM_PARENT_CALL_ID"] = parent_call_id
+        if run_id:
+            env["RLM_RUN_ID"] = run_id
+        env["RLM_ITERATION"] = str(iteration)
+        if log_path:
+            env["RLM_LOG_PATH"] = str(log_path)
+        if budget_state_file:
+            env["RLM_BUDGET_STATE_FILE"] = str(budget_state_file)
 
         try:
             proc = subprocess.run(

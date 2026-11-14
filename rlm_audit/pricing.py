@@ -14,6 +14,9 @@ class ModelPrice(NamedTuple):
 # Default pricing per million tokens (USD)
 DEFAULT_PRICE_TABLE: dict[str, ModelPrice] = {
     # Groq models
+    "openai/gpt-oss-120b": ModelPrice(0.59, 0.79),
+    "openai/gpt-oss-20b": ModelPrice(0.10, 0.15),
+    "qwen/qwen3.8-27b": ModelPrice(0.20, 0.20),
     "llama-3.3-70b-versatile": ModelPrice(0.59, 0.79),
     "llama-3.1-70b-versatile": ModelPrice(0.59, 0.79),
     "llama-3.1-8b-instant": ModelPrice(0.05, 0.08),
