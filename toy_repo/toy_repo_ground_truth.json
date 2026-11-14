@@ -1,0 +1,23 @@
+[
+  {
+    "file": "auth.py",
+    "line": 7,
+    "category": "security",
+    "severity": "high",
+    "evidence": "SECRET_API_KEY = \"sk-live-9f8234a1b0c9e7821034f55a1234abcd\""
+  },
+  {
+    "file": "db.py",
+    "line": 16,
+    "category": "security",
+    "severity": "critical",
+    "evidence": "query = f\"SELECT id, username, email, password_hash FROM users WHERE username = '{username}'\""
+  },
+  {
+    "file": "utils.py",
+    "line": 11,
+    "category": "dead_code",
+    "severity": "low",
+    "evidence": "def legacy_crc32_checksum(data: str) -> int: function is defined but never referenced or invoked in the repository."
+  }
+]
