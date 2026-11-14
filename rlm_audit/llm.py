@@ -1,12 +1,14 @@
 """Thin provider-agnostic LLM caller wrapper.
 
 Reads provider, API key, and default model from environment variables.
-Supports Groq, OpenAI, and Gemini APIs.
+Supports Groq, OpenAI, and Gemini APIs with rich observability and failover tracking.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
+import time
 from typing import Any
 
 try:
@@ -14,6 +16,24 @@ try:
     load_dotenv()
 except Exception:
     pass
+
+
+@dataclass
+class LLMResponse:
+    """Rich LLM execution response with observability metadata."""
+    content: str
+    model_requested: str
+    model_served: str
+    latency_ms: float
+    tokens_in: int
+    tokens_out: int
+    failovers: list[dict[str, str]] = field(default_factory=list)
+
+    def __str__(self) -> str:
+        return self.content
+
+    def __contains__(self, item: str) -> bool:
+        return item in self.content
 
 
 def get_provider() -> str:
@@ -59,79 +79,130 @@ def _get_available_groq_models(client: Any) -> list[str]:
         return []
 
 
-def _call_groq(model: str, messages: list[dict[str, str]], api_key: str) -> str:
+def _call_groq(
+    model: str,
+    messages: list[dict[str, str]],
+    api_key: str,
+    no_failover: bool = False,
+) -> LLMResponse:
     from openai import OpenAI, NotFoundError, BadRequestError
 
     global _RESOLVED_GROQ_MODEL
 
+    start_time = time.perf_counter()
     base_url = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
     client = OpenAI(api_key=api_key, base_url=base_url)
 
-    # If we already found a working model in a previous turn and no explicit model was requested, reuse it
-    if _RESOLVED_GROQ_MODEL and model == DEFAULT_GROQ_MODEL:
+    requested_model = model
+    if _RESOLVED_GROQ_MODEL and model == DEFAULT_GROQ_MODEL and not no_failover:
         model = _RESOLVED_GROQ_MODEL
 
-    # Discover live models from Groq account
-    live_models = _get_available_groq_models(client)
+    candidates: list[str] = [model]
+    if not no_failover:
+        live_models = _get_available_groq_models(client)
+        for m in GROQ_FALLBACK_MODELS:
+            if m not in candidates:
+                candidates.append(m)
+        for m in live_models:
+            if m not in candidates:
+                candidates.append(m)
 
-    # Build prioritized candidate list
-    candidates: list[str] = []
-    if model:
-        candidates.append(model)
-
-    # Add known fallbacks that exist in live_models or general fallbacks
-    for m in GROQ_FALLBACK_MODELS:
-        if m not in candidates:
-            candidates.append(m)
-
-    # Add any other live chat models discovered from account
-    for m in live_models:
-        if m not in candidates:
-            candidates.append(m)
-
+    failovers: list[dict[str, str]] = []
     last_err: Exception | None = None
 
-    for candidate in candidates:
+    for idx, candidate in enumerate(candidates):
         try:
             response = client.chat.completions.create(
                 model=candidate,
                 messages=messages,  # type: ignore[arg-type]
             )
+            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            content = response.choices[0].message.content or ""
+
+            usage = getattr(response, "usage", None)
+            tokens_in = getattr(usage, "prompt_tokens", 0) if usage else 0
+            tokens_out = getattr(usage, "completion_tokens", 0) if usage else 0
+
+            # Fallback approximations if provider omits token stats
+            if tokens_in == 0:
+                tokens_in = max(1, sum(len(m.get("content", "")) // 4 for m in messages))
+            if tokens_out == 0:
+                tokens_out = max(1, len(content) // 4)
+
             _RESOLVED_GROQ_MODEL = candidate
-            return response.choices[0].message.content or ""
+            return LLMResponse(
+                content=content,
+                model_requested=requested_model,
+                model_served=candidate,
+                latency_ms=latency_ms,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                failovers=failovers,
+            )
         except (NotFoundError, BadRequestError) as err:
+            if no_failover:
+                raise
             err_str = str(err).lower()
-            # If model is decommissioned, not found, or not accessible, proceed to next candidate
             if any(k in err_str for k in ["model", "decommissioned", "not found", "access", "invalid_request_error"]):
                 last_err = err
-                print(f"[Notice] Groq model '{candidate}' unavailable ({err.message if hasattr(err, 'message') else 'unsupported'}), trying next available model...")
+                next_model = candidates[idx + 1] if idx + 1 < len(candidates) else "none"
+                reason = err.message if hasattr(err, "message") else str(err)
+                failovers.append({
+                    "from_model": candidate,
+                    "to_model": next_model,
+                    "reason": reason,
+                })
+                print(f"[Notice] Groq model '{candidate}' unavailable ({reason}), trying next available model '{next_model}'...")
                 continue
             raise
 
     if last_err:
         raise last_err
-    return ""
+    raise RuntimeError(f"All model candidates failed for {requested_model}.")
 
 
-def _call_openai(model: str, messages: list[dict[str, str]], api_key: str) -> str:
+def _call_openai(
+    model: str,
+    messages: list[dict[str, str]],
+    api_key: str,
+) -> LLMResponse:
     from openai import OpenAI
 
+    start_time = time.perf_counter()
     base_url = os.environ.get("OPENAI_BASE_URL")
     client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
     response = client.chat.completions.create(
         model=model,
         messages=messages,  # type: ignore[arg-type]
     )
-    return response.choices[0].message.content or ""
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    content = response.choices[0].message.content or ""
+    usage = getattr(response, "usage", None)
+    tokens_in = getattr(usage, "prompt_tokens", 0) if usage else max(1, sum(len(m.get("content", "")) // 4 for m in messages))
+    tokens_out = getattr(usage, "completion_tokens", 0) if usage else max(1, len(content) // 4)
+
+    return LLMResponse(
+        content=content,
+        model_requested=model,
+        model_served=model,
+        latency_ms=latency_ms,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        failovers=[],
+    )
 
 
-def _call_gemini(model: str, messages: list[dict[str, str]], api_key: str) -> str:
+def _call_gemini(
+    model: str,
+    messages: list[dict[str, str]],
+    api_key: str,
+) -> LLMResponse:
     from google import genai
     from google.genai import types
 
+    start_time = time.perf_counter()
     client = genai.Client(api_key=api_key)
 
-    # Separate system prompt if present
     system_instruction = None
     contents: list[str] = []
 
@@ -155,24 +226,56 @@ def _call_gemini(model: str, messages: list[dict[str, str]], api_key: str) -> st
         contents=prompt_body,
         config=config,
     )
-    return response.text or ""
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    content = response.text or ""
+
+    usage = getattr(response, "usage_metadata", None)
+    tokens_in = getattr(usage, "prompt_token_count", 0) if usage else max(1, len(prompt_body) // 4)
+    tokens_out = getattr(usage, "candidates_token_count", 0) if usage else max(1, len(content) // 4)
+
+    return LLMResponse(
+        content=content,
+        model_requested=model,
+        model_served=model,
+        latency_ms=latency_ms,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        failovers=[],
+    )
 
 
-def call(model: str | None, messages: list[dict[str, str]]) -> str:
+def call(
+    model: str | None,
+    messages: list[dict[str, str]],
+    no_failover: bool = False,
+) -> LLMResponse:
     """Make an LLM call using the configured provider.
 
     Args:
         model: Model name/identifier (e.g. 'llama-3.3-70b-versatile', 'gpt-4o', 'gemini-2.5-flash').
                If empty or None, falls back to environment defaults.
         messages: List of message dictionaries with 'role' and 'content'.
+        no_failover: When True, disables fallback candidates if the requested model fails.
 
     Returns:
-        The text response generated by the model.
+        LLMResponse dataclass containing content, token metrics, latency, and failovers.
     """
+    env_no_failover = os.environ.get("NO_FAILOVER", "").lower() in ("1", "true", "yes")
+    effective_no_failover = no_failover or env_no_failover
+
     # Optional test mock support
     mock_response = os.environ.get("RLM_MOCK_RESPONSE")
     if mock_response is not None:
-        return mock_response
+        target_model = model or "mock-model"
+        return LLMResponse(
+            content=mock_response,
+            model_requested=target_model,
+            model_served=target_model,
+            latency_ms=10.0,
+            tokens_in=max(1, sum(len(m.get("content", "")) // 4 for m in messages)),
+            tokens_out=max(1, len(mock_response) // 4),
+            failovers=[],
+        )
 
     provider = get_provider()
 
@@ -184,7 +287,7 @@ def call(model: str | None, messages: list[dict[str, str]]) -> str:
                 "Please export GROQ_API_KEY=<your-key>."
             )
         target_model = model or os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL)
-        return _call_groq(target_model, messages, api_key)
+        return _call_groq(target_model, messages, api_key, no_failover=effective_no_failover)
 
     if provider == "openai":
         api_key = os.environ.get("OPENAI_API_KEY")

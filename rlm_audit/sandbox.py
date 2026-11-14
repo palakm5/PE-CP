@@ -30,6 +30,9 @@ class SandboxResult:
     exit_code: int
     timed_out: bool
     is_final: bool
+    exec_status: str  # "ok" | "error" | "timeout"
+    output_truncated: bool
+    error_message: str | None = None
     final_output: Any | None = None
 
 
@@ -123,7 +126,18 @@ def run_code(
             else:
                 combined = stderr
 
-        truncated = truncate_output(combined, max_chars=max_output_chars)
+        was_truncated = len(combined) > max_output_chars
+        truncated_text = truncate_output(combined, max_chars=max_output_chars)
+
+        if timed_out:
+            exec_status = "timeout"
+            error_message = f"Execution timed out after {timeout}s"
+        elif exit_code != 0:
+            exec_status = "error"
+            error_message = stderr.strip() or f"Process exited with code {exit_code}"
+        else:
+            exec_status = "ok"
+            error_message = None
 
         # Check if final() was called and persisted output
         is_final = False
@@ -139,9 +153,12 @@ def run_code(
         return SandboxResult(
             stdout=stdout,
             stderr=stderr,
-            combined_output=truncated,
+            combined_output=truncated_text,
             exit_code=exit_code,
             timed_out=timed_out,
             is_final=is_final,
+            exec_status=exec_status,
+            output_truncated=was_truncated,
+            error_message=error_message,
             final_output=final_output,
         )
