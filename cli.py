@@ -15,50 +15,149 @@ try:
 except Exception:
     pass
 
+from rlm_audit.evaluator import evaluate_findings, save_evaluation_result
 from rlm_audit.loop import run_rlm
 
 
-def compare_with_ground_truth(findings: list[dict], repo_path: Path) -> None:
-    """Compare discovered findings against toy_repo_ground_truth.json if present."""
-    ground_truth_file = repo_path / "toy_repo_ground_truth.json"
+def parse_target_file(path: Path) -> tuple[list[dict[str, Any]], str, dict[str, Any], float, int]:
+    """Parse a findings JSON file or audit JSONL log file.
+
+    Returns:
+        (findings, run_id, models, cost, tokens)
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"Target file not found: {path}")
+
+    # Check if JSONL
+    if path.suffix.lower() == ".jsonl":
+        findings: list[dict[str, Any]] = []
+        run_id = path.stem
+        models: dict[str, Any] = {}
+        tokens = 0
+        cost = 0.0
+
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                if record.get("record_type") == "run_summary":
+                    run_id = record.get("run_id", run_id)
+                    tokens = record.get("total_tokens", tokens)
+                    cost = record.get("estimated_cost", cost)
+                    models = {
+                        "requested": record.get("model_requested"),
+                        "served": record.get("model_served"),
+                    }
+                elif record.get("is_final") and record.get("final_findings"):
+                    data = record["final_findings"]
+                    if isinstance(data, list):
+                        findings = data
+
+        return findings, run_id, models, cost, tokens
+
+    # Otherwise parse as JSON
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if isinstance(data, list):
+        return data, path.stem, {}, 0.0, 0
+    if isinstance(data, dict):
+        findings = data.get("findings", data.get("final_findings", []))
+        run_id = data.get("run_id", path.stem)
+        models = data.get("models", {})
+        cost = data.get("cost", 0.0)
+        tokens = data.get("tokens", 0)
+        return findings, run_id, models, cost, tokens
+
+    return [], path.stem, {}, 0.0, 0
+
+
+def print_evaluation_summary(result) -> None:
+    """Print a clean human-readable summary of evaluation metrics."""
+    m = result.metrics
+    print("\n" + "=" * 65)
+    print(f"EVALUATION REPORT: {result.run_id}")
+    print("=" * 65)
+    print(f"Target Repo:        {result.repo}")
+    print(f"Ground Truth Items: {m['ground_truth_total']}")
+    print(f"Reported Findings:  {m['findings_total']}")
+    print("-" * 65)
+    print(f"True Positives:     {m['true_positives']}")
+    print(f"False Positives:    {m['false_positives']}")
+    print(f"Misses (FN):        {m['false_negatives']}")
+    print(f"Verified Evidence:  {m['verified_evidence_count']}/{m['findings_total']}")
+    print("-" * 65)
+    print(f"Precision:          {m['precision'] * 100:.1f}%")
+    print(f"Recall:             {m['recall'] * 100:.1f}%")
+    print(f"F1 Score:           {m['f1'] * 100:.1f}%")
+
+    if result.per_finding_verdicts:
+        print("\nFinding Verdicts:")
+        for idx, v in enumerate(result.per_finding_verdicts, 1):
+            f = v.finding
+            ev_icon = "✓ verified" if v.evidence_verified else "✗ unverified"
+            status_icon = "✅ TP" if v.verdict == "TP" else "❌ FP"
+            print(f"  #{idx} [{status_icon}] {f.get('file')}:{f.get('line')} ({f.get('category')}) - Evidence: {ev_icon}")
+            if v.verdict == "FP":
+                print(f"      Reason: {v.reason}")
+
+    if result.misses:
+        print("\nMissed Ground Truth Items:")
+        for idx, miss in enumerate(result.misses, 1):
+            print(f"  • {miss.get('file')}:{miss.get('line')} [{miss.get('category')}] ({miss.get('severity')})")
+            print(f"    Expected: {miss.get('evidence')[:70]}...")
+
+    print("=" * 65 + "\n")
+
+
+def handle_eval(
+    target_file: Path,
+    ground_truth_file: Path,
+    tolerance: int = 3,
+    repo_arg: str | None = None,
+) -> None:
+    """Execute evaluation against ground truth and write results/<run_id>.json."""
     if not ground_truth_file.exists():
-        return
+        print(f"Error: Ground truth file not found: {ground_truth_file}", file=sys.stderr)
+        sys.exit(1)
 
     try:
         with ground_truth_file.open("r", encoding="utf-8") as f:
             ground_truth = json.load(f)
     except Exception as exc:
-        print(f"Warning: Failed to read ground truth file: {exc}")
-        return
+        print(f"Error reading ground truth file: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-    print("\n" + "=" * 60)
-    print("GROUND TRUTH EVALUATION")
-    print("=" * 60)
+    findings, run_id, models, cost, tokens = parse_target_file(target_file)
 
-    found_count = 0
-    total_truth = len(ground_truth)
+    # Determine repo path for evidence verification
+    if repo_arg:
+        repo_path = Path(repo_arg).resolve()
+    elif (ground_truth_file.parent / "app.py").exists():
+        repo_path = ground_truth_file.parent.resolve()
+    else:
+        repo_path = Path(".").resolve()
 
-    for item in ground_truth:
-        target_file = item.get("file")
-        target_category = item.get("category")
-        matched = False
+    result = evaluate_findings(
+        findings=findings,
+        ground_truth=ground_truth,
+        repo_path=repo_path,
+        line_tolerance=tolerance,
+        run_id=run_id,
+        models=models,
+        cost=cost,
+        tokens=tokens,
+    )
 
-        for f in findings:
-            f_file = f.get("file", "")
-            if (target_file in f_file or f_file in target_file) and (
-                f.get("category", "").lower() == target_category.lower()
-            ):
-                matched = True
-                break
-
-        status = "✅ FOUND" if matched else "❌ MISSED"
-        if matched:
-            found_count += 1
-        print(f"[{status}] File: {target_file} | Category: {target_category} | Severity: {item.get('severity')}")
-        print(f"         Expected: {item.get('evidence')[:80]}...")
-
-    print(f"\nRecall Score: {found_count}/{total_truth} ({found_count / total_truth * 100:.1f}%)")
-    print("=" * 60)
+    out_path = save_evaluation_result(result)
+    print_evaluation_summary(result)
+    print(f"Saved evaluation metrics to: {out_path}\n")
 
 
 def report_log(log_path: Path) -> None:
@@ -159,10 +258,26 @@ def main() -> None:
     report_parser = subparsers.add_parser("report", help="Generate concise summary report from a log file")
     report_parser.add_argument("log_file", type=str, help="Path to the audit JSONL log file")
 
+    # Subcommand: eval
+    eval_parser = subparsers.add_parser("eval", help="Evaluate findings against ground truth")
+    eval_parser.add_argument("target_file", type=str, help="Path to findings JSON or audit JSONL log file")
+    eval_parser.add_argument("ground_truth", type=str, help="Path to ground truth JSON file")
+    eval_parser.add_argument("--tolerance", type=int, default=3, help="Line number match tolerance (default: 3)")
+    eval_parser.add_argument("--repo", type=str, default=None, help="Repository root path for evidence verification")
+
     args = parser.parse_args()
 
     if args.command == "report":
         report_log(Path(args.log_file).resolve())
+        return
+
+    if args.command == "eval":
+        handle_eval(
+            target_file=Path(args.target_file).resolve(),
+            ground_truth_file=Path(args.ground_truth).resolve(),
+            tolerance=args.tolerance,
+            repo_arg=args.repo,
+        )
         return
 
     if args.command == "audit":
@@ -199,7 +314,17 @@ def main() -> None:
                 print(f"  Evidence: {f.get('evidence', '')}")
                 print("-" * 60)
 
-        compare_with_ground_truth(findings, repo)
+        # Stricter evaluation if ground truth exists in repo
+        gt_file = repo / "toy_repo_ground_truth.json"
+        if gt_file.exists():
+            try:
+                with gt_file.open("r", encoding="utf-8") as f:
+                    gt_data = json.load(f)
+                res = evaluate_findings(findings, gt_data, repo_path=repo, line_tolerance=3, run_id=f"audit_{repo.name}")
+                save_evaluation_result(res)
+                print_evaluation_summary(res)
+            except Exception as exc:
+                print(f"Warning: Failed to run ground truth evaluation: {exc}")
 
 
 if __name__ == "__main__":
