@@ -16,6 +16,7 @@ except Exception:
     pass
 
 from rlm_audit.baselines import audit_repo
+from rlm_audit.benchmark import generate_benchmark_repo
 from rlm_audit.evaluator import evaluate_findings, save_evaluation_result
 
 
@@ -369,7 +370,20 @@ def main() -> None:
     eval_parser.add_argument("--tolerance", type=int, default=3, help="Line number match tolerance (default: 3)")
     eval_parser.add_argument("--repo", type=str, default=None, help="Repository root path for evidence verification")
 
+    # Subcommand: generate-benchmark
+    gen_parser = subparsers.add_parser("generate-benchmark", help="Generate synthetic benchmark repositories")
+    gen_parser.add_argument("output_dir", type=str, help="Directory to save generated repositories")
+    gen_parser.add_argument("--sizes", type=int, nargs="+", default=[10, 50, 200, 1000], help="File counts")
+    gen_parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
+
     args = parser.parse_args()
+
+    if args.command == "generate-benchmark":
+        out_base = Path(args.output_dir).resolve()
+        for size in args.sizes:
+            repo_dir, gt = generate_benchmark_repo(out_base, target_file_count=size, seed=args.seed)
+            print(f"Generated benchmark repository ({size} files): {repo_dir} (Ground truth items: {len(gt)})")
+        return
 
     if args.command == "report":
         report_log(Path(args.log_file).resolve())
