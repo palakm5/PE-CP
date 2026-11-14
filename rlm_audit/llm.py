@@ -112,50 +112,57 @@ def _call_groq(
     last_err: Exception | None = None
 
     for idx, candidate in enumerate(candidates):
-        try:
-            response = client.chat.completions.create(
-                model=candidate,
-                messages=messages,  # type: ignore[arg-type]
-            )
-            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            content = response.choices[0].message.content or ""
+        for attempt in range(3):
+            try:
+                response = client.chat.completions.create(
+                    model=candidate,
+                    messages=messages,  # type: ignore[arg-type]
+                    max_tokens=800,
+                )
+                latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                content = response.choices[0].message.content or ""
 
-            usage = getattr(response, "usage", None)
-            tokens_in = getattr(usage, "prompt_tokens", 0) if usage else 0
-            tokens_out = getattr(usage, "completion_tokens", 0) if usage else 0
+                usage = getattr(response, "usage", None)
+                tokens_in = getattr(usage, "prompt_tokens", 0) if usage else 0
+                tokens_out = getattr(usage, "completion_tokens", 0) if usage else 0
 
-            # Fallback approximations if provider omits token stats
-            if tokens_in == 0:
-                tokens_in = max(1, sum(len(m.get("content", "")) // 4 for m in messages))
-            if tokens_out == 0:
-                tokens_out = max(1, len(content) // 4)
+                # Fallback approximations if provider omits token stats
+                if tokens_in == 0:
+                    tokens_in = max(1, sum(len(m.get("content", "")) // 4 for m in messages))
+                if tokens_out == 0:
+                    tokens_out = max(1, len(content) // 4)
 
-            _RESOLVED_GROQ_MODEL = candidate
-            return LLMResponse(
-                content=content,
-                model_requested=requested_model,
-                model_served=candidate,
-                latency_ms=latency_ms,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                failovers=failovers,
-            )
-        except (NotFoundError, BadRequestError) as err:
-            if no_failover:
+                _RESOLVED_GROQ_MODEL = candidate
+                return LLMResponse(
+                    content=content,
+                    model_requested=requested_model,
+                    model_served=candidate,
+                    latency_ms=latency_ms,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    failovers=failovers,
+                )
+            except (NotFoundError, BadRequestError) as err:
+                if no_failover:
+                    raise
+                err_str = str(err).lower()
+                if any(k in err_str for k in ["model", "decommissioned", "not found", "access", "invalid_request_error"]):
+                    last_err = err
+                    next_model = candidates[idx + 1] if idx + 1 < len(candidates) else "none"
+                    reason = err.message if hasattr(err, "message") else str(err)
+                    failovers.append({
+                        "from_model": candidate,
+                        "to_model": next_model,
+                        "reason": reason,
+                    })
+                    print(f"[Notice] Groq model '{candidate}' unavailable ({reason}), trying next available model '{next_model}'...")
+                    break
                 raise
-            err_str = str(err).lower()
-            if any(k in err_str for k in ["model", "decommissioned", "not found", "access", "invalid_request_error"]):
-                last_err = err
-                next_model = candidates[idx + 1] if idx + 1 < len(candidates) else "none"
-                reason = err.message if hasattr(err, "message") else str(err)
-                failovers.append({
-                    "from_model": candidate,
-                    "to_model": next_model,
-                    "reason": reason,
-                })
-                print(f"[Notice] Groq model '{candidate}' unavailable ({reason}), trying next available model '{next_model}'...")
-                continue
-            raise
+            except Exception as err:
+                if ("429" in str(err) or "rate_limit" in str(err).lower()) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
 
     if last_err:
         raise last_err

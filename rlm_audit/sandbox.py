@@ -54,6 +54,7 @@ def run_code(
     iteration: int = 1,
     log_path: Path | None = None,
     budget_state_file: Path | None = None,
+    enable_sub_query: bool = True,
 ) -> SandboxResult:
     """Execute model Python code in a sandboxed subprocess.
 
@@ -84,6 +85,7 @@ def run_code(
         final_json_file = temp_dir / "final_result.json"
 
         # Harness script injects env helpers into builtins and executes snippet
+        sub_query_line = "builtins.sub_query = rlm_env.sub_query\n" if enable_sub_query else ""
         harness_file = temp_dir / "harness.py"
         harness_code = (
             "import sys\n"
@@ -95,8 +97,8 @@ def run_code(
             "builtins.list_files = rlm_env.list_files\n"
             "builtins.read_file = rlm_env.read_file\n"
             "builtins.grep = rlm_env.grep\n"
-            "builtins.sub_query = rlm_env.sub_query\n"
-            "builtins.final = rlm_env.final\n\n"
+            + sub_query_line
+            + "builtins.final = rlm_env.final\n\n"
             "with open(sys.argv[1], 'r', encoding='utf-8') as f:\n"
             "    user_src = f.read()\n\n"
             "compiled = compile(user_src, sys.argv[1], 'exec')\n"

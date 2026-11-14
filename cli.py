@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command-line interface for the RLM Code Auditor."""
+"""Command-line interface for the RLM Code Auditor and Baselines."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ try:
 except Exception:
     pass
 
+from rlm_audit.baselines import audit_repo
 from rlm_audit.evaluator import evaluate_findings, save_evaluation_result
-from rlm_audit.loop import run_rlm
 
 
 def parse_target_file(path: Path) -> tuple[list[dict[str, Any]], str, dict[str, Any], float, int]:
@@ -136,7 +136,6 @@ def handle_eval(
 
     findings, run_id, models, cost, tokens = parse_target_file(target_file)
 
-    # Determine repo path for evidence verification
     if repo_arg:
         repo_path = Path(repo_arg).resolve()
     elif (ground_truth_file.parent / "app.py").exists():
@@ -235,24 +234,129 @@ def report_log(log_path: Path) -> None:
     print("=" * 65 + "\n")
 
 
+def compare_all_methods(
+    repo_path: Path,
+    ground_truth_file: Path | None = None,
+    root_model: str | None = None,
+    no_failover: bool = False,
+) -> None:
+    """Run all methods on repo and output a side-by-side comparison table."""
+    methods = ["rlm", "long_context", "per_file", "agent", "bandit"]
+    rows: list[dict[str, Any]] = []
+
+    gt_path = ground_truth_file or (repo_path / "toy_repo_ground_truth.json")
+    ground_truth: list[dict[str, Any]] = []
+    if gt_path.exists():
+        try:
+            with gt_path.open("r", encoding="utf-8") as f:
+                ground_truth = json.load(f)
+        except Exception:
+            pass
+
+    print(f"\nRunning comparison across {len(methods)} methods on {repo_path}...")
+
+    for method in methods:
+        run_id = f"cmp_{method}_{repo_path.name}"
+        log_file = Path("logs") / f"{run_id}.jsonl"
+
+        try:
+            findings = audit_repo(
+                method=method,
+                repo_path=repo_path,
+                root_model=root_model,
+                no_failover=no_failover,
+                run_id=run_id,
+            )
+        except Exception as exc:
+            print(f"[{method}] Error: {exc}")
+            findings = []
+
+        # Parse metrics from generated log
+        tokens = 0
+        cost = 0.0
+        iters = 1
+        if log_file.exists():
+            try:
+                for line in log_file.read_text().splitlines():
+                    rec = json.loads(line)
+                    if rec.get("record_type") == "run_summary":
+                        tokens = rec.get("total_tokens", 0)
+                        cost = rec.get("estimated_cost", 0.0)
+                        iters = rec.get("iteration", 1)
+            except Exception:
+                pass
+
+        # Evaluate against ground truth
+        if ground_truth:
+            eval_res = evaluate_findings(
+                findings=findings,
+                ground_truth=ground_truth,
+                repo_path=repo_path,
+                run_id=run_id,
+            )
+            tp = eval_res.metrics["true_positives"]
+            fn = eval_res.metrics["false_negatives"]
+            prec = eval_res.metrics["precision"] * 100
+            rec = eval_res.metrics["recall"] * 100
+            f1 = eval_res.metrics["f1"] * 100
+        else:
+            tp, fn, prec, rec, f1 = len(findings), 0, 0.0, 0.0, 0.0
+
+        rows.append({
+            "Method": method.upper(),
+            "Found / Total": f"{tp}/{len(ground_truth)}" if ground_truth else f"{tp}",
+            "Missed": fn if ground_truth else 0,
+            "Precision": f"{prec:.1f}%" if ground_truth else "N/A",
+            "Recall": f"{rec:.1f}%" if ground_truth else "N/A",
+            "F1": f"{f1:.1f}%" if ground_truth else "N/A",
+            "Tokens": f"{tokens:,}",
+            "Cost ($)": f"${cost:.4f}",
+            "Iterations": iters,
+        })
+
+    # Print comparison table
+    print("\n" + "=" * 90)
+    print("METHOD COMPARISON TABLE")
+    print("=" * 90)
+    headers = ["Method", "Found / Total", "Missed", "Precision", "Recall", "F1", "Tokens", "Cost ($)", "Iterations"]
+    col_widths = [14, 15, 8, 11, 10, 8, 10, 11, 12]
+
+    header_str = " | ".join(h.ljust(w) for h, w in zip(headers, col_widths))
+    print(header_str)
+    print("-+-".join("-" * w for w in col_widths))
+
+    for r in rows:
+        line_str = " | ".join(str(r[h]).ljust(w) for h, w in zip(headers, col_widths))
+        print(line_str)
+    print("=" * 90 + "\n")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RLM-based Code Auditor")
+    parser = argparse.ArgumentParser(description="RLM Code Auditor and Baseline Methods")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Subcommand: audit
-    audit_parser = subparsers.add_parser("audit", help="Audit a repository for security and code issues")
+    audit_parser = subparsers.add_parser("audit", help="Audit a repository using chosen method")
     audit_parser.add_argument("repo_path", type=str, help="Path to repository to audit")
-    audit_parser.add_argument("--model", type=str, default=None, help="Root LLM model identifier")
-    audit_parser.add_argument("--max-iters", type=int, default=15, help="Maximum RLM iterations (default: 15)")
-    audit_parser.add_argument("--timeout", type=float, default=30.0, help="Per-execution timeout in seconds")
     audit_parser.add_argument(
-        "--task",
+        "--method",
         type=str,
-        default="Inspect the codebase and find all security vulnerabilities, dead code, and inconsistent APIs.",
-        help="Custom audit task description",
+        default="rlm",
+        choices=["rlm", "long_context", "per_file", "agent", "bandit"],
+        help="Audit method (default: rlm)",
     )
+    audit_parser.add_argument("--model", type=str, default=None, help="Root LLM model identifier")
+    audit_parser.add_argument("--max-iters", type=int, default=15, help="Maximum RLM/Agent iterations (default: 15)")
+    audit_parser.add_argument("--timeout", type=float, default=30.0, help="Per-execution timeout in seconds")
     audit_parser.add_argument("--no-failover", action="store_true", help="Disable fallback models on error")
     audit_parser.add_argument("--json", action="store_true", help="Output only raw JSON findings")
+
+    # Subcommand: compare-methods
+    cmp_parser = subparsers.add_parser("compare-methods", help="Run all 5 audit methods and print comparison table")
+    cmp_parser.add_argument("repo_path", type=str, help="Path to repository to audit")
+    cmp_parser.add_argument("--ground-truth", type=str, default=None, help="Path to ground truth JSON file")
+    cmp_parser.add_argument("--model", type=str, default=None, help="Root LLM model identifier")
+    cmp_parser.add_argument("--no-failover", action="store_true", help="Disable fallback models on error")
 
     # Subcommand: report
     report_parser = subparsers.add_parser("report", help="Generate concise summary report from a log file")
@@ -280,15 +384,21 @@ def main() -> None:
         )
         return
 
+    if args.command == "compare-methods":
+        repo = Path(args.repo_path).resolve()
+        gt = Path(args.ground_truth).resolve() if args.ground_truth else None
+        compare_all_methods(repo_path=repo, ground_truth_file=gt, root_model=args.model, no_failover=args.no_failover)
+        return
+
     if args.command == "audit":
         repo = Path(args.repo_path).resolve()
         if not repo.exists():
             print(f"Error: Repository path does not exist: {args.repo_path}", file=sys.stderr)
             sys.exit(1)
 
-        print(f"Starting RLM Code Audit on {repo} (Max iterations: {args.max_iters})")
-        findings = run_rlm(
-            task=args.task,
+        print(f"Starting [{args.method.upper()}] audit on {repo}")
+        findings = audit_repo(
+            method=args.method,
             repo_path=repo,
             root_model=args.model,
             max_iters=args.max_iters,
@@ -301,7 +411,7 @@ def main() -> None:
             return
 
         print("\n" + "=" * 60)
-        print("AUDIT FINDINGS")
+        print(f"AUDIT FINDINGS ({args.method.upper()})")
         print("=" * 60)
         if not findings:
             print("No findings reported.")
@@ -320,7 +430,7 @@ def main() -> None:
             try:
                 with gt_file.open("r", encoding="utf-8") as f:
                     gt_data = json.load(f)
-                res = evaluate_findings(findings, gt_data, repo_path=repo, line_tolerance=3, run_id=f"audit_{repo.name}")
+                res = evaluate_findings(findings, gt_data, repo_path=repo, line_tolerance=3, run_id=f"audit_{args.method}_{repo.name}")
                 save_evaluation_result(res)
                 print_evaluation_summary(res)
             except Exception as exc:
