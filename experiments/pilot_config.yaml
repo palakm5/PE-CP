@@ -1,0 +1,21 @@
+# Small pilot configuration for benchmarking
+methods:
+  - rlm
+  - long_context
+  - per_file
+  - agent
+  - bandit
+
+repo_sizes:
+  - 10
+  - 50
+
+repetitions: 2
+seed: 42
+output_dir: "experiments"
+benchmark_dir: "benchmark_repos"
+output_csv: "results.csv"
+max_cost_usd: 1.0
+no_failover: true
+max_iters: 10
+timeout: 30.0

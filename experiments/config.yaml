@@ -1,0 +1,23 @@
+# Full experiment configuration
+methods:
+  - rlm
+  - long_context
+  - per_file
+  - agent
+  - bandit
+
+repo_sizes:
+  - 10
+  - 50
+  - 200
+  - 1000
+
+repetitions: 5
+seed: 42
+output_dir: "experiments"
+benchmark_dir: "benchmark_repos"
+output_csv: "results.csv"
+max_cost_usd: 10.0
+no_failover: true
+max_iters: 15
+timeout: 45.0

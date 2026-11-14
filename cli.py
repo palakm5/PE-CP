@@ -18,6 +18,7 @@ except Exception:
 from rlm_audit.baselines import audit_repo
 from rlm_audit.benchmark import generate_benchmark_repo
 from rlm_audit.evaluator import evaluate_findings, save_evaluation_result
+from rlm_audit.experiments import ExperimentConfig, run_experiment
 
 
 def parse_target_file(path: Path) -> tuple[list[dict[str, Any]], str, dict[str, Any], float, int]:
@@ -376,7 +377,42 @@ def main() -> None:
     gen_parser.add_argument("--sizes", type=int, nargs="+", default=[10, 50, 200, 1000], help="File counts")
     gen_parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
 
+    # Subcommand: experiment
+    exp_parser = subparsers.add_parser("experiment", help="Run benchmark experiments matrix and log to results.csv")
+    exp_parser.add_argument("config", type=str, help="Path to experiment YAML configuration file")
+    exp_parser.add_argument("--pilot", action="store_true", help="Run small pilot (2 sizes: 10 & 50 files, 2 reps)")
+    exp_parser.add_argument("--dry-run", action="store_true", help="Print experiment plan and estimated cost without executing")
+
     args = parser.parse_args()
+
+    if args.command == "experiment":
+        cfg = ExperimentConfig.from_yaml(args.config)
+        if args.pilot:
+            cfg.repo_sizes = [10, 50]
+            cfg.repetitions = 2
+        print(f"Loaded experiment configuration from {args.config}")
+        print(f"Methods:     {cfg.methods}")
+        print(f"Repo sizes:  {cfg.repo_sizes}")
+        print(f"Repetitions: {cfg.repetitions}")
+        print(f"Max Cost:    ${cfg.max_cost_usd:.2f}")
+
+        # Estimate cost
+        # Based on average tokens per run from baseline benchmarks:
+        # rlm: ~12k tokens ($0.0025)
+        # long_context: ~2k-10k tokens ($0.0010)
+        # per_file: ~3k-15k tokens ($0.0020)
+        # agent: ~25k tokens ($0.0050)
+        # bandit: 0 tokens ($0.0000)
+        # Average per run across methods: ~$0.002
+        total_runs = len(cfg.methods) * len(cfg.repo_sizes) * cfg.repetitions
+        est_cost_min = round(total_runs * 0.0015, 4)
+        est_cost_max = round(total_runs * 0.0050, 4)
+        print(f"Total planned runs: {total_runs}")
+        print(f"Estimated total cost: ~${est_cost_min:.4f} - ${est_cost_max:.4f} USD")
+
+        csv_path = run_experiment(cfg, dry_run=args.dry_run)
+        print(f"\nExperiment execution complete. Results saved to: {csv_path}")
+        return
 
     if args.command == "generate-benchmark":
         out_base = Path(args.output_dir).resolve()

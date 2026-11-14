@@ -6,6 +6,8 @@
 # Logs and outputs
 logs/
 results/
+experiments/logs/
+benchmark_repos/
 
 # Python cache & virtual environments
 __pycache__/
